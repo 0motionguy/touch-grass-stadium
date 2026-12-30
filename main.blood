@@ -1,0 +1,1165 @@
+/// Builds the stadiums of Touch Grass (play.pnl.meme): boxes, tubes, lathe shapes, spectators, the street and the lawn, sorted into clusters for the graphics card.
+///
+/// builder.js says what goes where. The vertices are columns in this module's memory: `place` is the position, `grain` the UV, `dye` the color and material,
+/// `bit` four numbers for the shader. A call appends vertices and returns how many there are now. by-hand.js does the same in JavaScript, bit for bit:
+/// the same f64 steps in the same order, rounded once to f32 at the end. Sines and cosines come from JavaScript, because Blood's could differ in the last bit.
+namespace grass
+
+/// Material number of a neon tube. Its UV holds its age instead: old tubes flicker.
+const TUBE: u32 = 38
+
+/// The current state, like a canvas context: a 3x4 matrix, the shader numbers, the material, the age of a neon tube (`tired`). JavaScript writes it before a call.
+@derive(Copy)
+priv struct Pen {
+    x0: f64, x1: f64, x2: f64, x3: f64,
+    y0: f64, y1: f64, y2: f64, y3: f64,
+    z0: f64, z1: f64, z2: f64, z3: f64,
+    moves: simd<f32, 4>,
+    kind: u32,
+    tired: f64,
+    /// Only seen from across the pitch: boxes lose their back and underside, round things some of their sides.
+    far: bool,
+    round: f64,
+    /// Wind every face so that it points away from the center (hx, hy, hz).
+    wound: bool,
+    hx: f64, hy: f64, hz: f64,
+}
+
+priv fn Pen.read(s: [f64]) -> Pen {
+    Pen {
+        x0: s[0], x1: s[1], x2: s[2], x3: s[3],
+        y0: s[4], y1: s[5], y2: s[6], y3: s[7],
+        z0: s[8], z1: s[9], z2: s[10], z3: s[11],
+        moves: std.simd.f32x4.from_array([s[12].to_f32(), s[13].to_f32(), s[14].to_f32(), s[15].to_f32()]),
+        kind: s[16].to_u32(),
+        tired: s[17],
+        far: s[18] != 0.0,
+        round: s[19],
+        wound: s[20] != 0.0,
+        hx: s[21], hy: s[22], hz: s[23],
+    }
+}
+
+// Random numbers and colors.
+
+/// The next random number, 0 to 1. The same generator as in by-hand.js.
+@inline @overflow(wrap)
+priv fn luck(mut dice: [u32]) -> f64 {
+    let next = dice[0] * 1664525 + 1013904223
+    dice[0] = next
+    next.to_f64() / 4294967296.0
+}
+
+@inline
+priv fn tint(v: u32, f: f64) -> u32 {
+    let t = (v & 255).to_f64() * f + 0.5
+    if t >= 255.0 { 255 } else if t > 0.0 { t.to_u32() } else { 0 }
+}
+
+/// Makes a color lighter or darker, with a little random variation.
+@inline
+priv fn shade(mut dice: [u32], color: u32, by: f64, spread: f64) -> u32 {
+    let off = (luck(mut dice) * 2.0 - 1.0) * spread
+    let f = 1.0 + by + off
+    (tint(color >> 16, f) << 16) | (tint(color >> 8, f) << 8) | tint(color, f)
+}
+
+/// 0xRRGGBB and a material number, packed as the bytes R, G, B, material.
+@inline
+priv fn ink(color: u32, kind: u32) -> u32 {
+    ((color >> 16) & 255) | (color & 0xff00) | ((color & 255) << 16) | ((kind & 255) << 24)
+}
+
+// Vertices and triangles.
+
+@inline(always) @overflow(wrap)
+priv fn corner(mut place: [f32], mut grain: [f32], mut dye: [u32], mut bit: [f32], n: u64, k: Pen, dip: u32, x: f64, y: f64, z: f64, u: f64, w: f64) {
+    let p = n * 3
+    place[p] = (k.x0 * x + k.x1 * y + k.x2 * z + k.x3).to_f32()
+    place[p + 1] = (k.y0 * x + k.y1 * y + k.y2 * z + k.y3).to_f32()
+    place[p + 2] = (k.z0 * x + k.z1 * y + k.z2 * z + k.z3).to_f32()
+    let g = n * 2
+    grain[g] = u.to_f32()
+    grain[g + 1] = w.to_f32()
+    dye[n] = dip
+    std.simd.f32x4.store_slice(k.moves, mut bit, n * 4)
+}
+
+@inline @overflow(wrap)
+priv fn face(mut place: [f32], mut grain: [f32], mut dye: [u32], mut bit: [f32], n: u64, k: Pen, color: u32,
+    ax: f64, ay: f64, az: f64, bx: f64, by: f64, bz: f64, cx: f64, cy: f64, cz: f64,
+    au: f64, av: f64, bu: f64, bv: f64, cu: f64, cv: f64) -> u64 {
+    let dip = ink(color, k.kind)
+    let old = k.kind == TUBE
+    let a0 = if old { k.tired } else { au }
+    let a1 = if old { k.tired } else { av }
+    let b0 = if old { k.tired } else { bu }
+    let b1 = if old { k.tired } else { bv }
+    let c0 = if old { k.tired } else { cu }
+    let c1 = if old { k.tired } else { cv }
+    corner(mut place, mut grain, mut dye, mut bit, n, k, dip, ax, ay, az, a0, a1)
+    if k.wound {
+        let ux = bx - ax
+        let uy = by - ay
+        let uz = bz - az
+        let vx = cx - ax
+        let vy = cy - ay
+        let vz = cz - az
+        let out = (uy * vz - uz * vy) * ((ax + bx + cx) / 3.0 - k.hx) + (uz * vx - ux * vz) * ((ay + by + cy) / 3.0 - k.hy) + (ux * vy - uy * vx) * ((az + bz + cz) / 3.0 - k.hz)
+        if out < 0.0 {
+            corner(mut place, mut grain, mut dye, mut bit, n + 1, k, dip, cx, cy, cz, c0, c1)
+            corner(mut place, mut grain, mut dye, mut bit, n + 2, k, dip, bx, by, bz, b0, b1)
+            return n + 3
+        }
+    }
+    corner(mut place, mut grain, mut dye, mut bit, n + 1, k, dip, bx, by, bz, b0, b1)
+    corner(mut place, mut grain, mut dye, mut bit, n + 2, k, dip, cx, cy, cz, c0, c1)
+    n + 3
+}
+
+/// A quad as two triangles, with UVs from 0 to 1.
+@inline
+priv fn four(mut place: [f32], mut grain: [f32], mut dye: [u32], mut bit: [f32], n: u64, k: Pen, color: u32,
+    ax: f64, ay: f64, az: f64, bx: f64, by: f64, bz: f64, cx: f64, cy: f64, cz: f64, dx: f64, dy: f64, dz: f64) -> u64 {
+    let half = face(mut place, mut grain, mut dye, mut bit, n, k, color, ax, ay, az, bx, by, bz, cx, cy, cz, 0.0, 0.0, 1.0, 0.0, 1.0, 1.0)
+    face(mut place, mut grain, mut dye, mut bit, half, k, color, ax, ay, az, cx, cy, cz, dx, dy, dz, 0.0, 0.0, 1.0, 1.0, 0.0, 1.0)
+}
+
+// Boxes.
+
+/// One side of a box. `u` and `v` run along the face, `n` is its normal.
+priv fn side(mut place: [f32], mut grain: [f32], mut dye: [u32], mut bit: [f32], at: u64, k: Pen, tone: u32, x: f64, y: f64, z: f64,
+    ux: f64, uy: f64, uz: f64, vx: f64, vy: f64, vz: f64, nx: f64, ny: f64, nz: f64, lu: f64, lv: f64, ln: f64, e: f64, start: f64, long: f64) -> u64 {
+    let p = lu - e
+    let q = lv - e
+    let along = lv * 2.0 == long
+    let x0 = x + ux * -1.0 * p
+    let y0 = y + uy * -1.0 * p
+    let z0 = z + uz * -1.0 * p
+    let x1 = x + ux * p
+    let y1 = y + uy * p
+    let z1 = z + uz * p
+    let ax = x0 + vx * -1.0 * q + nx * ln
+    let ay = y0 + vy * -1.0 * q + ny * ln
+    let az = z0 + vz * -1.0 * q + nz * ln
+    let bx = x1 + vx * -1.0 * q + nx * ln
+    let by = y1 + vy * -1.0 * q + ny * ln
+    let bz = z1 + vz * -1.0 * q + nz * ln
+    let cx = x1 + vx * q + nx * ln
+    let cy = y1 + vy * q + ny * ln
+    let cz = z1 + vz * q + nz * ln
+    let dx = x0 + vx * q + nx * ln
+    let dy = y0 + vy * q + ny * ln
+    let dz = z0 + vz * q + nz * ln
+    if along {
+        let u0 = start - lv
+        let u1 = start + lv
+        let half = face(mut place, mut grain, mut dye, mut bit, at, k, tone, ax, ay, az, bx, by, bz, cx, cy, cz, u0, -lu, u0, lu, u1, lu)
+        face(mut place, mut grain, mut dye, mut bit, half, k, tone, ax, ay, az, cx, cy, cz, dx, dy, dz, u0, -lu, u1, lu, u1, -lu)
+    } else {
+        let u0 = start - lu
+        let u1 = start + lu
+        let half = face(mut place, mut grain, mut dye, mut bit, at, k, tone, ax, ay, az, bx, by, bz, cx, cy, cz, u0, -lv, u1, -lv, u1, lv)
+        face(mut place, mut grain, mut dye, mut bit, half, k, tone, ax, ay, az, cx, cy, cz, dx, dy, dz, u0, -lv, u1, lv, u0, lv)
+    }
+}
+
+@inline
+priv fn least(a: f64, b: f64) -> f64 { if b < a { b } else { a } }
+@inline
+priv fn most(a: f64, b: f64) -> f64 { if b > a { b } else { a } }
+
+/// A box: center, size and bevel (`cut`). Beveled edges catch the light. At most 132 vertices.
+@export("grass_box")
+pub fn grass_box(pen: [f64], mut dice: [u32], mut place: [f32], mut grain: [f32], mut dye: [u32], mut bit: [f32], from: u32,
+    color: u32, x: f64, y: f64, z: f64, w: f64, h: f64, d: f64, cut: f64) -> u32 {
+    let k = Pen.read(pen)
+    let n = from.to_u64()
+    let a = w / 2.0
+    let b = h / 2.0
+    let c = d / 2.0
+    let e = if k.far && cut < 0.04 { 0.0 } else { least(least(least(cut, a * 0.6), b * 0.6), c * 0.6) }
+    let start = luck(mut dice) * 40.0
+    let long = most(most(w, h), d)
+    for turn in 0..2 {
+        let near = turn == 1
+        let i = if near { 1.0 } else { -1.0 }
+        if near || !k.far {
+            let tone = shade(mut dice, color, 0.0, 0.025)
+            n = side(mut place, mut grain, mut dye, mut bit, n, k, tone, x, y, z, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, i, a, b, c, e, start, long)
+        }
+        let flank = shade(mut dice, color, -0.05, 0.025)
+        n = side(mut place, mut grain, mut dye, mut bit, n, k, flank, x, y, z, 0.0, 0.0, 1.0, 0.0, 1.0, 0.0, i, 0.0, 0.0, c, b, a, e, start, long)
+        if near || !k.far {
+            let lid = shade(mut dice, color, if near { 0.07 } else { -0.16 }, 0.025)
+            n = side(mut place, mut grain, mut dye, mut bit, n, k, lid, x, y, z, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, i, 0.0, a, c, b, e, start, long)
+        }
+    }
+    if e == 0.0 { return n.to_u32() }
+    let rim = shade(mut dice, color, 0.13, 0.025)
+    let low = shade(mut dice, color, -0.1, 0.025)
+    for up in 0..2 {
+        let i = if up == 1 { 1.0 } else { -1.0 }
+        for way in 0..2 {
+            let j = if way == 1 { 1.0 } else { -1.0 }
+            let tone = if up == 1 { rim } else { low }
+            n = four(mut place, mut grain, mut dye, mut bit, n, k, tone, x - a + e, y + i * b, z + j * (c - e), x + a - e, y + i * b, z + j * (c - e), x + a - e, y + i * (b - e), z + j * c, x - a + e, y + i * (b - e), z + j * c)
+            n = four(mut place, mut grain, mut dye, mut bit, n, k, tone, x + j * (a - e), y + i * b, z - c + e, x + j * (a - e), y + i * b, z + c - e, x + j * a, y + i * (b - e), z + c - e, x + j * a, y + i * (b - e), z - c + e)
+            n = four(mut place, mut grain, mut dye, mut bit, n, k, rim, x + i * (a - e), y - b + e, z + j * c, x + i * (a - e), y + b - e, z + j * c, x + i * a, y + b - e, z + j * (c - e), x + i * a, y - b + e, z + j * (c - e))
+            for end in 0..2 {
+                let s = if end == 1 { 1.0 } else { -1.0 }
+                n = face(mut place, mut grain, mut dye, mut bit, n, k, tone, x + j * (a - e), y + i * b, z + s * (c - e), x + j * a, y + i * (b - e), z + s * (c - e), x + j * (a - e), y + i * (b - e), z + s * c, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+            }
+        }
+    }
+    n.to_u32()
+}
+
+// Tubes and lathe shapes.
+
+@derive(Copy)
+priv struct V { x: f64, y: f64, z: f64 }
+
+@inline
+priv fn V.dot(a: V, b: V) -> f64 { a.x * b.x + a.y * b.y + a.z * b.z }
+/// a + b * s.
+@inline
+priv fn V.along(a: V, b: V, s: f64) -> V { V { x: a.x + b.x * s, y: a.y + b.y * s, z: a.z + b.z * s } }
+@inline
+priv fn V.cross(a: V, b: V) -> V { V { x: a.y * b.z - a.z * b.y, y: a.z * b.x - a.x * b.z, z: a.x * b.y - a.y * b.x } }
+/// Normalizes like three.js: multiplies by 1 / length, and a zero vector stays zero.
+@inline
+priv fn V.unit(a: V) -> V {
+    let long = (a.x * a.x + a.y * a.y + a.z * a.z).sqrt()
+    let s = 1.0 / (if long == 0.0 { 1.0 } else { long })
+    V { x: a.x * s, y: a.y * s, z: a.z * s }
+}
+@inline
+priv fn spot(path: [f64], i: u64) -> V { V { x: path[i * 3], y: path[i * 3 + 1], z: path[i * 3 + 2] } }
+@inline
+priv fn between(a: V, b: V) -> V { V { x: b.x - a.x, y: b.y - a.y, z: b.z - a.z } }
+
+/// Rounds to the nearest integer, halves up, like Math.round.
+@inline
+priv fn nearest(x: f64) -> i32 {
+    let t = x + 0.5
+    let whole = t.to_i32()
+    if whole.to_f64() > t { whole - 1 } else { whole }
+}
+
+/// Fewer sides for things that are far away or small on the screen.
+priv fn sides_of(k: Pen, sides: u64, cap: u64, floor: u64) -> u64 {
+    let s = if k.far && sides > cap { cap } else { sides }
+    if k.round < 1.0 {
+        let less = nearest(s.to_f64() * k.round).to_u64()
+        if less < floor { floor } else { less }
+    } else { s }
+}
+
+/// `path`: x, y, z per point. `rounds`: cosines and sines from JavaScript. The table for s sides starts at s * (s + 1) and has s + 1 pairs.
+@export("grass_tube")
+pub fn grass_tube(pen: [f64], mut dice: [u32], mut place: [f32], mut grain: [f32], mut dye: [u32], mut bit: [f32], from: u32,
+    rounds: [f64], color: u32, path: [f64], r: f64, sides: u32, end: f64) -> u32 {
+    tube(mut dice, mut place, mut grain, mut dye, mut bit, from.to_u64(), Pen.read(pen), rounds, color, path, r, sides.to_u64(), end).to_u32()
+}
+
+priv fn tube(mut dice: [u32], mut place: [f32], mut grain: [f32], mut dye: [u32], mut bit: [f32], from: u64, k: Pen,
+    rounds: [f64], color: u32, path: [f64], r: f64, wanted: u64, end: f64) -> u64 {
+    let sides = sides_of(k, wanted, if r < 0.03 { 3 } else if r < 0.08 { 4 } else { 6 }, 4)
+    let points = path.len() / 3
+    let last = points - 1
+    // At a sharp bend, make two tubes that overlap a little.
+    for i in 1..last {
+        let here = spot(path, i)
+        let come = between(spot(path, i - 1), here).unit()
+        let go = between(here, spot(path, i + 1)).unit()
+        if come.dot(go) > 0.62 { continue }
+        let first: Vec<f64> = path[..i * 3].to_vec()
+        let over = here.along(come, r * 0.7)
+        first.push(over.x)
+        first.push(over.y)
+        first.push(over.z)
+        let half = tube(mut dice, mut place, mut grain, mut dye, mut bit, from, k, rounds, color, first, r, sides, end)
+        let back = here.along(go, -r * 0.7)
+        let second: Vec<f64> = [back.x, back.y, back.z]
+        for v in path[(i + 1) * 3..] { second.push(v) }
+        return tube(mut dice, mut place, mut grain, mut dye, mut bit, half, k, rounds, color, second, r, sides, end)
+    }
+    let one = sides * 3
+    let turn = rounds[sides * (sides + 1)..(sides + 1) * (sides + 2)]
+    let rings: Vec<f64> = Vec.filled<f64>(points * one, 0.0)
+    let across = V { x: 0.0, y: 0.0, z: 0.0 }
+    let m: u64 = 0
+    for i in 0..points {
+        let p = spot(path, i)
+        let way = between(spot(path, if i == 0 { 0 } else { i - 1 }), spot(path, if i == last { last } else { i + 1 })).unit()
+        if i == 0 {
+            let c = (V { x: 0.0, y: 1.0, z: 0.0 }).cross(way)
+            across = if c.dot(c) < 0.01 { V { x: 1.0, y: 0.0, z: 0.0 } } else { c.unit() }
+        }
+        across = across.along(way, -across.dot(way)).unit()
+        let up = way.cross(across)
+        let radius = r + (end - r) * i.to_f64() / last.to_f64()
+        for s in 0..sides {
+            let c = turn[s * 2]
+            let d = turn[s * 2 + 1]
+            rings[m] = p.x + (across.x * c + up.x * d) * radius
+            rings[m + 1] = p.y + (across.y * c + up.y * d) * radius
+            rings[m + 2] = p.z + (across.z * c + up.z * d) * radius
+            m += 3
+        }
+    }
+    let tone: [u32; 64] = [0; 64]
+    for s in 0..sides { tone[s] = shade(mut dice, color, 0.0, 0.05) }
+    let q: [f64] = rings
+    let n = from
+    for i in 1..points {
+        for s in 0..sides {
+            let c = i * one + s * 3
+            let d = i * one + (if s + 1 == sides { 0 } else { s + 1 }) * 3
+            let a = c - one
+            let b = d - one
+            n = four(mut place, mut grain, mut dye, mut bit, n, k, tone[s], q[a], q[a + 1], q[a + 2], q[b], q[b + 1], q[b + 2], q[d], q[d + 1], q[d + 2], q[c], q[c + 1], q[c + 2])
+        }
+    }
+    let z = last * one
+    for s in 2..sides {
+        let a = s * 3
+        let b = a - 3
+        n = face(mut place, mut grain, mut dye, mut bit, n, k, tone[0], q[0], q[1], q[2], q[a], q[a + 1], q[a + 2], q[b], q[b + 1], q[b + 2], 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+        n = face(mut place, mut grain, mut dye, mut bit, n, k, tone[0], q[z], q[z + 1], q[z + 2], q[z + b], q[z + b + 1], q[z + b + 2], q[z + a], q[z + a + 1], q[z + a + 2], 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+    }
+    n
+}
+
+/// A lathe shape: `profile` is radius and height, from the bottom up. `colors`: one for everything, or one per step.
+@export("grass_turned")
+pub fn grass_turned(pen: [f64], mut dice: [u32], mut place: [f32], mut grain: [f32], mut dye: [u32], mut bit: [f32], from: u32,
+    rounds: [f64], colors: [u32], profile: [f64], wanted: u32, x: f64, y: f64, z: f64, oval: f64) -> u32 {
+    let k = Pen.read(pen)
+    let steps = profile.len() / 2
+    let thin = true
+    for i in 0..steps { if !(profile[i * 2] < 0.16) { thin = false } }
+    let sides = sides_of(k, wanted.to_u64(), if thin { 5 } else { 9 }, 5)
+    let turn = rounds[sides * (sides + 1)..(sides + 1) * (sides + 2)]
+    let n = from.to_u64()
+    for i in 1..steps {
+        let r0 = profile[i * 2 - 2]
+        let r1 = profile[i * 2]
+        let y0 = y + profile[i * 2 - 1]
+        let y1 = y + profile[i * 2 + 1]
+        let color = colors[if i - 1 < colors.len() { i - 1 } else { colors.len() - 1 }]
+        for s in 0..sides {
+            let tone = shade(mut dice, color, 0.0, 0.04)
+            let c0 = turn[s * 2]
+            let s0 = turn[s * 2 + 1]
+            let c1 = turn[s * 2 + 2]
+            let s1 = turn[s * 2 + 3]
+            let ax = x + c0 * r0
+            let az = z + s0 * r0 * oval
+            let dx = x + c1 * r1
+            let dz = z + s1 * r1 * oval
+            if r1 != 0.0 { n = face(mut place, mut grain, mut dye, mut bit, n, k, tone, ax, y0, az, x + c0 * r1, y1, z + s0 * r1 * oval, dx, y1, dz, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0) }
+            if r0 != 0.0 { n = face(mut place, mut grain, mut dye, mut bit, n, k, tone, ax, y0, az, dx, y1, dz, x + c1 * r0, y0, z + s1 * r0 * oval, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0) }
+        }
+    }
+    n.to_u32()
+}
+
+// Spectators.
+
+/// Copies a finished model (a person, a tree, a car) to a new place in new colors. `pick` has a color index per vertex, `inks` the colors.
+@export("grass_paste")
+pub fn grass_paste(pen: [f64], mut place: [f32], mut grain: [f32], mut dye: [u32], mut bit: [f32], from: u32,
+    body: [f64], at: [f32], pick: [u16], inks: [u32]) -> u32 {
+    let k = Pen.read(pen)
+    let n = from.to_u64()
+    let many = pick.len()
+    put_down(mut place[n * 3..(n + many) * 3], k, body)
+    let _ = std.slice.copy_from(mut grain[n * 2..(n + many) * 2], at)
+    dress(mut dye[n..n + many], pick, inks)
+    hold(mut bit[n * 4..(n + many) * 4], k)
+    (n + many).to_u32()
+}
+
+@overflow(wrap)
+priv fn hold(mut to: [f32], k: Pen) {
+    let i: u64 = 0
+    while i + 4 <= to.len() {
+        std.simd.f32x4.store_slice(k.moves, mut to, i)
+        i += 4
+    }
+}
+
+@overflow(wrap)
+priv fn put_down(mut to: [f32], k: Pen, body: [f64]) {
+    let i: u64 = 0
+    while i + 3 <= body.len() {
+        let x = body[i]
+        let y = body[i + 1]
+        let z = body[i + 2]
+        to[i] = (k.x0 * x + k.x1 * y + k.x2 * z + k.x3).to_f32()
+        to[i + 1] = (k.y0 * x + k.y1 * y + k.y2 * z + k.y3).to_f32()
+        to[i + 2] = (k.z0 * x + k.z1 * y + k.z2 * z + k.z3).to_f32()
+        i += 3
+    }
+}
+
+priv fn dress(mut to: [u32], pick: [u16], inks: [u32]) {
+    for i in 0..pick.len() { to[i] = inks[pick[i].to_u64()] }
+}
+
+// Smooth normals: all vertices at the same point share one, the average of the faces around it, weighted by area.
+
+@export("grass_soft")
+pub fn grass_soft(place: [f32], mut out: [f32]) -> u32 {
+    let n = place.len() / 3
+    let which: Vec<u32> = Vec.filled<u32>(n, 0)
+    let count = meet(place, 1000.0, mut which)
+    let sum: Vec<f64> = Vec.filled<f64>(count * 3, 0.0)
+    lean(place, which, mut sum)
+    // Normalized once per point, not once per vertex: about five vertices share a point.
+    for p in 0..count {
+        let x = sum[p * 3]
+        let y = sum[p * 3 + 1]
+        let z = sum[p * 3 + 2]
+        let far = (x * x + y * y + z * z).sqrt()
+        let long = if far == 0.0 { 1.0 } else { far }
+        sum[p * 3] = x / long
+        sum[p * 3 + 1] = y / long
+        sum[p * 3 + 2] = z / long
+    }
+    for i in 0..n {
+        let p = which[i].to_u64() * 3
+        out[i * 3] = sum[p].to_f32()
+        out[i * 3 + 1] = sum[p + 1].to_f32()
+        out[i * 3 + 2] = sum[p + 2].to_f32()
+    }
+    count.to_u32()
+}
+
+@inline @overflow(wrap)
+priv fn point_hash(a: i32, b: i32, c: i32) -> u32 {
+    (((a.to_u32() * 73856093) ^ (b.to_u32() * 19349663) ^ (c.to_u32() * 83492791)) * 0x9e3779b1) >> 8
+}
+
+/// Finds vertices at the same point, on a grid of 1 / `fine` meters. `which` gets the number of that point for every vertex. Returns how many points there are.
+@overflow(wrap)
+priv fn meet(place: [f32], fine: f64, mut which: [u32]) -> u64 {
+    let n = which.len()
+    let size: u64 = 256
+    while size * 2 < n * 3 { size *= 2 }
+    // 0 is an empty slot, otherwise the number of the point plus one.
+    let table: Vec<u32> = Vec.filled<u32>(size, 0)
+    let spots: Vec<i32> = Vec.filled<i32>(n * 3, 0)
+    let count: u64 = 0
+    for i in 0..n {
+        let a = nearest(place[i * 3].to_f64() * fine)
+        let b = nearest(place[i * 3 + 1].to_f64() * fine)
+        let c = nearest(place[i * 3 + 2].to_f64() * fine)
+        let at = point_hash(a, b, c).to_u64() & (size - 1)
+        while true {
+            let id = table[at].to_u64()
+            if id == 0 {
+                spots[count * 3] = a
+                spots[count * 3 + 1] = b
+                spots[count * 3 + 2] = c
+                which[i] = count.to_u32()
+                count += 1
+                table[at] = count.to_u32()
+                break
+            }
+            let s = (id - 1) * 3
+            if spots[s] == a && spots[s + 1] == b && spots[s + 2] == c {
+                which[i] = (id - 1).to_u32()
+                break
+            }
+            at = (at + 1) & (size - 1)
+        }
+    }
+    count
+}
+
+/// Adds the cross product of every triangle to its three points. It is longer for larger faces, so they count more.
+@overflow(wrap)
+priv fn lean(place: [f32], which: [u32], mut sum: [f64]) {
+    let t: u64 = 0
+    while t + 3 <= which.len() {
+        let i = t * 3
+        let ax = place[i].to_f64()
+        let ay = place[i + 1].to_f64()
+        let az = place[i + 2].to_f64()
+        let bx = place[i + 3].to_f64() - ax
+        let by = place[i + 4].to_f64() - ay
+        let bz = place[i + 5].to_f64() - az
+        let cx = place[i + 6].to_f64() - ax
+        let cy = place[i + 7].to_f64() - ay
+        let cz = place[i + 8].to_f64() - az
+        let x = by * cz - bz * cy
+        let y = bz * cx - bx * cz
+        let z = bx * cy - by * cx
+        for v in 0..3 {
+            let p = which[t + v].to_u64() * 3
+            sum[p] += x
+            sum[p + 1] += y
+            sum[p + 2] += z
+        }
+        t += 3
+    }
+}
+
+// Normals for things with a drawn outline, like those that fly among the players.
+
+/// `soft`: the average of all faces around a point, for the outline. `normal`: only of those at a shallow angle to the vertex's own face, for the shading.
+@export("grass_rim")
+pub fn grass_rim(place: [f32], mut soft: [f32], mut normal: [f32]) -> u32 {
+    rim(place, mut soft, mut normal).to_u32()
+}
+
+@overflow(wrap)
+priv fn rim(place: [f32], mut soft: [f32], mut normal: [f32]) -> u64 {
+    let corners = place.len() / 3
+    let faces = corners / 3
+    let which: Vec<u32> = Vec.filled<u32>(corners, 0)
+    let count = meet(place, 2000.0, mut which)
+    let ways: Vec<f32> = Vec.filled<f32>(faces * 3, 0.0)
+    for f in 0..faces {
+        let p = f * 9
+        let ax = place[p].to_f64()
+        let ay = place[p + 1].to_f64()
+        let az = place[p + 2].to_f64()
+        let bx = place[p + 3].to_f64() - ax
+        let by = place[p + 4].to_f64() - ay
+        let bz = place[p + 5].to_f64() - az
+        let cx = place[p + 6].to_f64() - ax
+        let cy = place[p + 7].to_f64() - ay
+        let cz = place[p + 8].to_f64() - az
+        let x = by * cz - bz * cy
+        let y = bz * cx - bx * cz
+        let z = bx * cy - by * cx
+        let s = 1.0 / some_length((x * x + y * y + z * z).sqrt())
+        ways[f * 3] = (x * s).to_f32()
+        ways[f * 3 + 1] = (y * s).to_f32()
+        ways[f * 3 + 2] = (z * s).to_f32()
+    }
+    // The faces around every point, one list after the other: point p has starts[p] to starts[p + 1].
+    let starts: Vec<u32> = Vec.filled<u32>(count + 1, 0)
+    for p in which { starts[p.to_u64() + 1] += 1 }
+    for p in 0..count {
+        let sum = starts[p]
+        starts[p + 1] += sum
+    }
+    let next: Vec<u32> = starts.clone()
+    let round: Vec<u32> = Vec.filled<u32>(corners, 0)
+    for i in 0..corners {
+        let p = which[i].to_u64()
+        let at = next[p]
+        round[at.to_u64()] = (i / 3).to_u32()
+        next[p] = at + 1
+    }
+    for i in 0..corners {
+        let own = i / 3 * 3
+        let ax = ways[own].to_f64()
+        let ay = ways[own + 1].to_f64()
+        let az = ways[own + 2].to_f64()
+        let bx: f64 = 0.0
+        let by: f64 = 0.0
+        let bz: f64 = 0.0
+        let dx: f64 = 0.0
+        let dy: f64 = 0.0
+        let dz: f64 = 0.0
+        let p = which[i].to_u64()
+        for j in starts[p].to_u64()..starts[p + 1].to_u64() {
+            let f = round[j].to_u64() * 3
+            let x = ways[f].to_f64()
+            let y = ways[f + 1].to_f64()
+            let z = ways[f + 2].to_f64()
+            bx += x
+            by += y
+            bz += z
+            if x * ax + y * ay + z * az > 0.62 {
+                dx += x
+                dy += y
+                dz += z
+            }
+        }
+        let long = bx * bx + by * by + bz * bz
+        let all = 1.0 / long.sqrt()
+        let near = 1.0 / some_length((dx * dx + dy * dy + dz * dz).sqrt())
+        let flat = !(long > 1e-6)
+        soft[i * 3] = (if flat { ax } else { bx * all }).to_f32()
+        soft[i * 3 + 1] = (if flat { ay } else { by * all }).to_f32()
+        soft[i * 3 + 2] = (if flat { az } else { bz * all }).to_f32()
+        normal[i * 3] = (dx * near).to_f32()
+        normal[i * 3 + 1] = (dy * near).to_f32()
+        normal[i * 3 + 2] = (dz * near).to_f32()
+    }
+    count
+}
+
+/// 1 instead of 0, so that nothing is divided by zero.
+@inline
+priv fn some_length(x: f64) -> f64 { if x == 0.0 { 1.0 } else { x } }
+
+// The wet street of Hong Kong, pixel by pixel.
+
+/// Random numbers, the lattice for the noise below.
+@export("grass_throws")
+pub fn grass_throws(mut dice: [u32], mut out: [f32]) -> u32 {
+    for i in 0..out.len() { out[i] = luck(mut dice).to_f32() }
+    0
+}
+
+/// Three layers of value noise at different scales: their steps per pixel along x and along y.
+const ALONG: [f64; 3] = [0.014, 0.047, 0.004]
+const DOWN: [f64; 3] = [0.019, 0.068, 0.006]
+
+/// Rows `top` to `end` of an image: red, green, blue, and how wet it is as alpha. `field`: 65,536 random numbers. `out` starts with row `top`.
+@export("grass_street")
+pub fn grass_street(field: [f32], mut dice: [u32], mut out: [u32], wide: u32, top: u32, end: u32) -> u32 {
+    let w = wide.to_u64()
+    // The same in every row, so it is computed once: for each layer the lattice point to the left of a pixel, and the eased distance from it.
+    let whole: Vec<u32> = Vec.filled<u32>(w * 3, 0)
+    let part: Vec<f64> = Vec.filled<f64>(w * 3, 0.0)
+    for f in 0..3 {
+        for i in 0..w {
+            let x = i.to_f64() * ALONG[f]
+            let u = x.to_u32()
+            whole[f * w + i] = u
+            part[f * w + i] = ease(x - u.to_f64())
+        }
+    }
+    // Where one of the layers reaches its next lattice point. All pixels in between lie between the same twelve.
+    let turns: Vec<u32> = [0]
+    for i in 1..w {
+        if whole[i] != whole[i - 1] || whole[w + i] != whole[w + i - 1] || whole[w * 2 + i] != whole[w * 2 + i - 1] { turns.push(i.to_u32()) }
+    }
+    turns.push(wide)
+    let row: u64 = 0
+    for j in top.to_u64()..end.to_u64() {
+        street_row(field, mut dice, mut out[row * w..(row + 1) * w], whole, part, turns, j.to_f64())
+        row += 1
+    }
+    0
+}
+
+@inline
+priv fn ease(d: f64) -> f64 { d * d * (3.0 - 2.0 * d) }
+
+/// 1.5 * 2^52. Adding it and subtracting it again rounds to the nearest integer, ties to even, as a Uint8ClampedArray does.
+const ROUNDS: f64 = 6755399441055744.0
+
+/// One call per row: a browser starts with baseline code and only switches to the optimized version with the next call.
+@inline(never) @overflow(wrap)
+priv fn street_row(field: [f32], mut dice: [u32], mut out: [u32], whole: [u32], part: [f64], turns: [u32], j: f64) {
+    let w = out.len()
+    let y: [f64; 3] = [j * DOWN[0], j * DOWN[1], j * DOWN[2]]
+    let v: [u32; 3] = [y[0].to_u32(), y[1].to_u32(), y[2].to_u32()]
+    let throw = dice[0]
+    let one = std.simd.f64x2.splat(1.0)
+    let even = std.simd.f64x2.splat(ROUNDS)
+    for t in 1..turns.len() {
+        let from = turns[t - 1].to_u64()
+        let to = turns[t].to_u64()
+        let a = Hill.at(field, whole[from] + (v[0] << 8), ease(y[0] - v[0].to_f64()))
+        let b = Hill.at(field, whole[w + from] + (v[1] << 8), ease(y[1] - v[1].to_f64()))
+        let c = Hill.at(field, whole[w * 2 + from] + (v[2] << 8), ease(y[2] - v[2].to_f64()))
+        let i = from
+        while i < to {
+            // Two pixels at a time. If there is only one left, the second half of the vector is thrown away.
+            let pair = i + 1 < to
+            let first = throw * 1664525 + 1013904223
+            let second = first * 1664525 + 1013904223
+            throw = if pair { second } else { first }
+            let luck = std.simd.f64x2.from_array([first.to_f64() / 4294967296.0, second.to_f64() / 4294967296.0])
+            let ha = a.high(one, two(part, i, pair))
+            let hb = b.high(one, two(part, w + i, pair))
+            let hc = c.high(one, two(part, w * 2 + i, pair))
+            let light = std.simd.f64x2.splat(28.0) + luck * std.simd.f64x2.splat(23.0) + std.simd.f64x2.splat(13.0) * hb + std.simd.f64x2.splat(4.0) * hc
+            let wet = std.simd.f64x2.splat(170.0) * ha + std.simd.f64x2.splat(126.0) * hb + std.simd.f64x2.splat(310.0) * hc - std.simd.f64x2.splat(135.0)
+            let full = std.simd.f64x2.min(std.simd.f64x2.max(wet, std.simd.f64x2.splat(0.0)), std.simd.f64x2.splat(255.0))
+            // `light` is between 28 and 68, so the three colors need no clamping.
+            let red = light * std.simd.f64x2.splat(0.63) + even - even
+            let green = light * std.simd.f64x2.splat(0.84) + even - even
+            let blue = light * std.simd.f64x2.splat(1.36) + even - even
+            let all = red + green * std.simd.f64x2.splat(256.0) + blue * std.simd.f64x2.splat(65536.0) + (full + even - even) * std.simd.f64x2.splat(16777216.0)
+            out[i] = all.lane(0).to_u32()
+            if pair { out[i + 1] = all.lane(1).to_u32() }
+            i += 2
+        }
+    }
+    dice[0] = throw
+}
+
+@inline(always)
+priv fn two(part: [f64], at: u64, pair: bool) -> simd<f64, 2> {
+    if pair { std.simd.f64x2.load_slice(part, at) } else { std.simd.f64x2.splat(part[at]) }
+}
+
+/// The four lattice values around a pixel, and how far down between them the row lies.
+@derive(Copy)
+priv struct Hill { a: simd<f64, 2>, b: simd<f64, 2>, c: simd<f64, 2>, d: simd<f64, 2>, up: simd<f64, 2>, down: simd<f64, 2> }
+
+@inline(always) @overflow(wrap)
+priv fn Hill.at(field: [f32], at: u32, dy: f64) -> Hill {
+    let corner = std.simd.f64x2.splat(field[(at & 65535).to_u64()].to_f64())
+    Hill {
+        a: corner,
+        b: std.simd.f64x2.splat(field[((at + 1) & 65535).to_u64()].to_f64()),
+        c: std.simd.f64x2.splat(field[((at + 256) & 65535).to_u64()].to_f64()),
+        d: std.simd.f64x2.splat(field[((at + 257) & 65535).to_u64()].to_f64()),
+        up: std.simd.f64x2.splat(1.0 - dy),
+        down: std.simd.f64x2.splat(dy),
+    }
+}
+
+@inline(always)
+priv fn Hill.high(h: Hill, one: simd<f64, 2>, dx: simd<f64, 2>) -> simd<f64, 2> {
+    (h.a * (one - dx) + h.b * dx) * h.up + (h.c * (one - dx) + h.d * dx) * h.down
+}
+
+// The lawn of Clover Hill, pixel by pixel, and the blades of grass on it.
+
+/// The grass texture is 400 by 400 pixels. The lawn repeats it side by side with its mirror image, so everything repeats after 800 pixels.
+const TILE: u64 = 400
+/// Size of the mask that says how dark, how dense and how rough the grass is. The lawn is four times as large in both directions: 2,400 by 1,600 pixels.
+const ACROSS: u64 = 600
+const DEEP: u64 = 400
+/// 1.5 * 2^23: does for f32 what ROUNDS does for f64.
+const EVEN: f32 = 12582912.0
+
+/// The brightness of the grass texture. Each row holds a row of the texture, followed by its mirror image.
+@export("grass_turf")
+pub fn grass_turf(tile: [u32], mut turf: [f32]) -> u32 {
+    for y in 0..TILE {
+        for x in 0..TILE {
+            let p = tile[y * TILE + x]
+            let light = (((p >> 8) & 255).to_f64() * 0.48 + (p & 255).to_f64() * 0.27).to_f32()
+            turf[y * TILE * 2 + x] = light
+            turf[(y + 1) * TILE * 2 - 1 - x] = light
+        }
+    }
+    0
+}
+
+/// Paints the lawn from row `top` on, as many rows as fit into `out`. The first three bytes per pixel in `masks` say how dark, how dense and how rough the grass is there.
+@export("grass_lawn")
+pub fn grass_lawn(turf: [f32], masks: [u32], mut out: [u32], top: u32) -> u32 {
+    let wide = ACROSS * 4
+    let line: Vec<f32> = Vec.filled<f32>((ACROSS + 2) * 3, 0.0)
+    let y = top.to_u64()
+    let at: u64 = 0
+    while at + wide <= out.len() {
+        between_rows(masks, y, mut line)
+        let r = y % (TILE * 2)
+        let own = if r < TILE { r } else { TILE * 2 - 1 - r }
+        lawn_row(turf[own * TILE * 2..(own + 1) * TILE * 2], line, mut out[at..at + wide])
+        at += wide
+        y += 1
+    }
+    0
+}
+
+/// Interpolates the mask vertically for row `y` of the lawn. `line` gets one row per channel, each with its first and its last value repeated at the ends.
+/// The weights are multiples of 1/8, so f32 holds every result exactly.
+@overflow(wrap)
+priv fn between_rows(masks: [u32], y: u64, mut line: [f32]) {
+    let eighths = y * 2 + 5
+    let row = eighths / 8
+    let part = (eighths % 8).to_f32() / 8.0
+    let upper = if row == 0 { 0 } else { row - 1 }
+    let lower = if row < DEEP { row } else { DEEP - 1 }
+    for k in 0..ACROSS + 2 {
+        let x = if k == 0 { 0 } else if k > ACROSS { ACROSS - 1 } else { k - 1 }
+        let a = masks[upper * ACROSS + x]
+        let b = masks[lower * ACROSS + x]
+        for c in 0..3 {
+            let by = (c * 8).to_u32()
+            let from = ((a >> by) & 255).to_f32()
+            line[c * (ACROSS + 2) + k] = from + (((b >> by) & 255).to_f32() - from) * part
+        }
+    }
+}
+
+/// One row of the lawn, four pixels at a time. They surround one pixel of the mask: two on its left, two on its right.
+@inline(never) @overflow(wrap)
+priv fn lawn_row(turf: [f32], line: [f32], mut out: [u32]) {
+    let next = ACROSS + 2
+    let t: u64 = 0
+    for j in 0..ACROSS {
+        let dark = around(line, j)
+        let thick = around(line, next + j)
+        let rough = around(line, next * 2 + j)
+        let light = std.simd.f32x4.load_slice(turf, t) + thick * std.simd.f32x4.splat(32.0 / 255.0) + rough * std.simd.f32x4.splat(23.0 / 255.0)
+        let red = whole_bytes(light * (std.simd.f32x4.splat(1.06) - dark * std.simd.f32x4.splat(0.66 / 255.0)) + thick * std.simd.f32x4.splat(7.0 / 255.0))
+        let green = whole_bytes(light * (std.simd.f32x4.splat(1.32) - dark * std.simd.f32x4.splat(0.62 / 255.0)) + std.simd.f32x4.splat(15.0))
+        let blue = whole_bytes(light * (std.simd.f32x4.splat(0.42) + dark * std.simd.f32x4.splat(0.042 / 255.0)) + std.simd.f32x4.splat(19.0))
+        // Together they are below 2^24, so one f32 holds all three exactly. The alpha is always 255.
+        let all = std.simd.f32x4.to_u32(red + green * std.simd.f32x4.splat(256.0) + blue * std.simd.f32x4.splat(65536.0))
+        std.simd.u32x4.store_slice(std.simd.u32x4.wrapping_add(all, std.simd.u32x4.splat(0xff00_0000)), mut out, j * 4)
+        t += 4
+        if t == TILE * 2 { t = 0 }
+    }
+}
+
+/// Interpolates horizontally: the values of the four pixels around mask pixel `at + 1`.
+@inline(always) @overflow(wrap)
+priv fn around(line: [f32], at: u64) -> simd<f32, 4> {
+    let here = line[at + 1]
+    std.simd.f32x4.splat(here) + std.simd.f32x4.splat(line[at] - here) * std.simd.f32x4.from_array([0.375, 0.125, 0.0, 0.0])
+        + std.simd.f32x4.splat(line[at + 2] - here) * std.simd.f32x4.from_array([0.0, 0.0, 0.125, 0.375])
+}
+
+/// Clamps at 255 and rounds, ties to even. Nothing here is below 0.
+@inline(always)
+priv fn whole_bytes(x: simd<f32, 4>) -> simd<f32, 4> {
+    std.simd.f32x4.min(x, std.simd.f32x4.splat(255.0)) + std.simd.f32x4.splat(EVEN) - std.simd.f32x4.splat(EVEN)
+}
+
+/// Rounds down, like Math.floor.
+@inline @overflow(wrap)
+priv fn below(x: f64) -> i32 {
+    let t = x.to_i32()
+    if t.to_f64() > x { t - 1 } else { t }
+}
+
+/// Value noise at any point, negative coordinates included.
+@inline @overflow(wrap)
+priv fn noise(field: [f32], x: f64, y: f64) -> f64 {
+    let u = below(x)
+    let v = below(y)
+    let dx = ease(x - u.to_f64())
+    let dy = ease(y - v.to_f64())
+    let at = u.to_u32() + (v.to_u32() << 8)
+    let a = field[(at & 65535).to_u64()].to_f64()
+    let b = field[((at + 1) & 65535).to_u64()].to_f64()
+    let c = field[((at + 256) & 65535).to_u64()].to_f64()
+    let d = field[((at + 257) & 65535).to_u64()].to_f64()
+    (a * (1.0 - dx) + b * dx) * (1.0 - dy) + (c * (1.0 - dx) + d * dx) * dy
+}
+
+/// As many tufts of grass as `uv` has room for: four blades each, one triangle per blade.
+@export("grass_blades")
+pub fn grass_blades(field: [f32], mut dice: [u32], mut place: [f32], mut tint: [f32], mut uv: [f32]) -> u32 {
+    let tufts = uv.len() / 24
+    for t in 0..tufts { tuft(field, mut dice, mut place[t * 36..t * 36 + 36], mut tint[t * 36..t * 36 + 36], mut uv[t * 24..t * 24 + 24]) }
+    tufts.to_u32()
+}
+
+@inline(never) @overflow(wrap)
+priv fn tuft(field: [f32], mut dice: [u32], mut place: [f32], mut tint: [f32], mut uv: [f32]) {
+    let x = luck(mut dice) * 41.0 - 20.5
+    let z = luck(mut dice) * 23.8 - 12.4
+    let tall = z.abs() > 9.45 || x.abs() > 16.0
+    let n = noise(field, x * 0.79, z * 0.85)
+    let height = if tall { 0.114 + 0.32 * n } else { 0.048 + n * n * 0.104 }
+    let lean = (noise(field, x * 0.31, z * 0.59) - 0.4) * height * 1.75
+    for j in 0..4 {
+        let a = x + luck(mut dice) * 0.12
+        let b = z + luck(mut dice) * 0.08
+        let w = 0.008 + luck(mut dice) * 0.024
+        let t = 0.66 + luck(mut dice) * 0.67
+        blade(mut place, mut tint, mut uv, j * 3, a - w, -0.002, b, 0.65 * t)
+        blade(mut place, mut tint, mut uv, j * 3 + 1, a + w, -0.002, b, 0.77 * t)
+        let tip = a + lean + (luck(mut dice) - 0.5) * height
+        let high = height * (luck(mut dice) * 0.74 + 0.64)
+        blade(mut place, mut tint, mut uv, j * 3 + 2, tip, high, b + 0.023, t * 1.73)
+    }
+}
+
+@inline(always) @overflow(wrap)
+priv fn blade(mut place: [f32], mut tint: [f32], mut uv: [f32], n: u64, x: f64, y: f64, z: f64, t: f64) {
+    place[n * 3] = x.to_f32()
+    place[n * 3 + 1] = y.to_f32()
+    place[n * 3 + 2] = z.to_f32()
+    tint[n * 3] = t.to_f32()
+    tint[n * 3 + 1] = t.to_f32()
+    tint[n * 3 + 2] = least(t, 1.32).to_f32()
+    uv[n * 2] = (0.5 + x / 48.0).to_f32()
+    uv[n * 2 + 1] = (0.5 - z / 32.0).to_f32()
+}
+
+// Sorting into clusters, so that the game only draws what the camera can see.
+
+const RUN: u64 = 384
+const SLOTS: u64 = 1024
+/// Numbers per cluster in `cells`, after the first four: its start and end in the index list, then the lowest and the highest point of its bounding box.
+const LINE: u64 = 8
+
+/// Removes duplicate vertices within a run of triangles and groups nearby runs into clusters. `cells` gets the number of vertices kept, the number of clusters,
+/// and 1 if the first cluster always has to be drawn, then eight numbers per cluster. With up to 65,535 vertices the indices are packed as u16.
+/// `words` and `bits` are `place` and `bit` again, read as integers. Four numbers are read and written at a time, so every column except `dye` and `bit`
+/// needs one or two spare numbers at its end.
+@export("grass_blocks")
+pub fn grass_blocks(place: [f32], words: [u32], grain: [u32], dye: [u32], bit: [f32], bits: [u32], soft: [f32], bent: u32,
+    mut to_place: [f32], mut to_grain: [u32], mut to_dye: [u32], mut to_bit: [f32], mut to_soft: [f32], mut steps: [u32], mut cells: [f64]) -> u32 {
+    let corners = dye.len()
+    let runs = runs_of(place, corners)
+    let many = runs.len() - 1
+    let first: Vec<u32> = Vec.filled<u32>(corners, 0)
+    let boxes: Vec<f64> = Vec.filled<f64>(many * 6, 0.0)
+    let roaming: Vec<u32> = []
+    let still: Vec<u32> = []
+    let table: [u32; 1024] = [0; 1024]
+    for r in 0..many {
+        let from = runs[r].to_u64()
+        let to = runs[r + 1].to_u64()
+        twins(words, grain, dye, bits, from, to, mut table, mut first)
+        if bent != 0 { bent_room(place, from, to, mut boxes[r * 6..r * 6 + 6]) } else { room_of(place, from, to, mut boxes[r * 6..r * 6 + 6]) }
+        let roams = stirs(dye[from..to], bit[from * 4..to * 4])
+        let wide = boxes[r * 6 + 3] - boxes[r * 6]
+        let high = boxes[r * 6 + 4] - boxes[r * 6 + 1]
+        let deep = boxes[r * 6 + 5] - boxes[r * 6 + 2]
+        // Things larger than a stand are almost always visible, and would only blow up the bounding box of their cluster.
+        if roams || (wide * wide + high * high + deep * deep).sqrt() > 14.0 { roaming.push(r.to_u32()) } else { still.push(r.to_u32()) }
+    }
+    let ends: Vec<u32> = []
+    let spare: Vec<u32> = Vec.filled<u32>(still.len(), 0)
+    split(mut still.view_of_mut(), boxes, mut spare, 0, mut ends)
+    let moved: Vec<u32> = Vec.filled<u32>(corners, 0)
+    let kept: u64 = 0
+    let k: u64 = 0
+    let line: u64 = 0
+    let blocks = ends.len() + (if roaming.len() > 0 { 1 } else { 0 })
+    for b in 0..blocks {
+        let free = roaming.len() > 0 && b == 0
+        let e = if roaming.len() > 0 { b } else { b + 1 }
+        let group: [u32] = if free { roaming[..] } else { still[(if e == 1 { 0 } else { ends[e - 2].to_u64() })..ends[e - 1].to_u64()] }
+        let start = k
+        let box: [f64; 6] = [std.f64.INFINITY, std.f64.INFINITY, std.f64.INFINITY, -std.f64.INFINITY, -std.f64.INFINITY, -std.f64.INFINITY]
+        for r in group {
+            let own = boxes[r.to_u64() * 6..r.to_u64() * 6 + 6]
+            for a in 0..3 {
+                box[a] = least(box[a], own[a])
+                box[a + 3] = most(box[a + 3], own[a + 3])
+            }
+            for i in runs[r.to_u64()].to_u64()..runs[r.to_u64() + 1].to_u64() {
+                let f = first[i].to_u64()
+                if f == i {
+                    keep(place, grain, dye, bit, soft, i, mut to_place, mut to_grain, mut to_dye, mut to_bit, mut to_soft, kept)
+                    moved[i] = kept.to_u32()
+                    kept += 1
+                }
+                steps[k] = moved[f]
+                k += 1
+            }
+        }
+        let l = 4 + line * LINE
+        cells[l] = start.to_f64()
+        cells[l + 1] = k.to_f64()
+        for a in 0..6 { cells[l + 2 + a] = box[a] }
+        line += 1
+    }
+    if kept <= 65535 { narrow(mut steps, k) }
+    cells[0] = kept.to_f64()
+    cells[1] = line.to_f64()
+    cells[2] = if roaming.len() > 0 { 1.0 } else { 0.0 }
+    kept.to_u32()
+}
+
+/// Packs the indices into 16 bits each, in place.
+priv fn narrow(mut steps: [u32], many: u64) {
+    let i: u64 = 0
+    while i < many {
+        steps[i / 2] = steps[i] | ((if i + 1 < many { steps[i + 1] } else { 0 }) << 16)
+        i += 2
+    }
+}
+
+/// Splits the triangles into runs of up to 128. A jump of more than 9 meters starts a new run too, as from the end of one row of seats to the start of the next.
+priv fn runs_of(place: [f32], corners: u64) -> Vec<u32> {
+    let runs: Vec<u32> = [0]
+    let from: u64 = 0
+    let i: u64 = 3
+    while i < corners {
+        let dx = (place[i * 3].to_f64() - place[from * 3].to_f64()).abs()
+        let dz = (place[i * 3 + 2].to_f64() - place[from * 3 + 2].to_f64()).abs()
+        if i - from >= RUN || dx + dz > 9.0 {
+            from = i
+            runs.push(i.to_u32())
+        }
+        i += 3
+    }
+    runs.push(corners.to_u32())
+    runs
+}
+
+@inline @overflow(wrap)
+priv fn slot_of(x: u32, y: u32, z: u32, d: u32) -> u64 {
+    (((((((x * 0x9e3779b1) ^ y) * 0x85ebca6b) ^ z) * 0xc2b2ae35) ^ d) >> 22).to_u64()
+}
+
+/// For every vertex of a run, finds the first identical one. `table` is a hash table that holds vertex numbers plus one. What earlier runs left in it
+/// is never above `start`, so it doesn't have to be cleared.
+@overflow(wrap)
+priv fn twins(words: [u32], grain: [u32], dye: [u32], bits: [u32], from: u64, to: u64, mut table: [u32], mut first: [u32]) {
+    let start = from.to_u32()
+    for i in from..to {
+        let p = i * 3
+        let at = slot_of(words[p], words[p + 1], words[p + 2], dye[i])
+        while true {
+            let e = table[at]
+            if e <= start {
+                table[at] = i.to_u32() + 1
+                first[i] = i.to_u32()
+                break
+            }
+            if alike(words, grain, dye, bits, (e - 1).to_u64(), i) {
+                first[i] = e - 1
+                break
+            }
+            at = (at + 1) & (SLOTS - 1)
+        }
+    }
+}
+
+/// Whether two vertices are identical, bit for bit.
+@inline(always) @overflow(wrap)
+priv fn alike(words: [u32], grain: [u32], dye: [u32], bits: [u32], j: u64, i: u64) -> bool {
+    (std.simd.u32x4.load_slice(words, j * 3) == std.simd.u32x4.load_slice(words, i * 3)).bitmask() & 7 == 7 && dye[j] == dye[i]
+        && (std.simd.u32x4.load_slice(bits, j * 4) == std.simd.u32x4.load_slice(bits, i * 4)).all()
+        && (std.simd.u32x4.load_slice(grain, j * 2) == std.simd.u32x4.load_slice(grain, i * 2)).bitmask() & 3 == 3
+}
+
+/// The bounding box of a run.
+@overflow(wrap)
+priv fn room_of(place: [f32], from: u64, to: u64, mut box: [f64]) {
+    let low = std.simd.f32x4.splat(std.f32.INFINITY)
+    let high = std.simd.f32x4.splat(-std.f32.INFINITY)
+    for i in from..to {
+        let v = std.simd.f32x4.load_slice(place, i * 3)
+        low = std.simd.f32x4.min(low, v)
+        high = std.simd.f32x4.max(high, v)
+    }
+    for a in 0..3 {
+        box[a] = low.lane(a).to_f64()
+        box[a + 3] = high.lane(a).to_f64()
+    }
+}
+
+/// The same for the Moon, where the ground curves down on all sides.
+@overflow(wrap)
+priv fn bent_room(place: [f32], from: u64, to: u64, mut box: [f64]) {
+    room_of(place, from, to, mut box)
+    box[1] = std.f64.INFINITY
+    box[4] = -std.f64.INFINITY
+    for i in from..to {
+        let x = place[i * 3].to_f64() * 0.8
+        let z = place[i * 3 + 2].to_f64()
+        let y = place[i * 3 + 1].to_f64()
+        let out = (x * x + z * z).sqrt() - 17.0
+        if out > 0.0 { y -= out * out * 0.0125 }
+        box[1] = least(box[1], y)
+        box[4] = most(box[4], y)
+    }
+}
+
+/// Whether anything in a run moves. The last number of `bit` says how a vertex moves, and two materials always fly.
+priv fn stirs(dye: [u32], bit: [f32]) -> bool {
+    for i in 0..dye.len() {
+        let how = bit[i * 4 + 3]
+        let kind = dye[i] >> 24
+        if (how != 1.0 && how < 22.5) || kind == 34 || kind == 35 { return true }
+    }
+    false
+}
+
+@inline(always) @overflow(wrap)
+priv fn keep(place: [f32], grain: [u32], dye: [u32], bit: [f32], soft: [f32], i: u64, mut to_place: [f32], mut to_grain: [u32], mut to_dye: [u32], mut to_bit: [f32], mut to_soft: [f32], n: u64) {
+    std.simd.f32x4.store_slice(std.simd.f32x4.load_slice(place, i * 3), mut to_place, n * 3)
+    std.simd.u32x4.store_slice(std.simd.u32x4.load_slice(grain, i * 2), mut to_grain, n * 2)
+    to_dye[n] = dye[i]
+    std.simd.f32x4.store_slice(std.simd.f32x4.load_slice(bit, i * 4), mut to_bit, n * 4)
+    if soft.len() > 0 { std.simd.f32x4.store_slice(std.simd.f32x4.load_slice(soft, i * 3), mut to_soft, n * 3) }
+}
+
+/// Splits the list in half along its longest axis until a cluster has at most sixteen runs. `ends` gets the end of every cluster in the list.
+priv fn split(mut list: [u32], boxes: [f64], mut spare: [u32], base: u64, mut ends: Vec<u32>) {
+    if list.len() <= 16 {
+        if list.len() == 0 { return }
+        for i in 1..list.len() {
+            let v = list[i]
+            let j = i
+            while j > 0 && list[j - 1] > v {
+                list[j] = list[j - 1]
+                j -= 1
+            }
+            list[j] = v
+        }
+        ends.push((base + list.len()).to_u32())
+        return
+    }
+    let axis: u64 = 0
+    let widest = -1.0
+    for a in 0..3 {
+        let low = std.f64.INFINITY
+        let high = -std.f64.INFINITY
+        for r in list {
+            let m = middle(boxes, r, a)
+            low = least(low, m)
+            high = most(high, m)
+        }
+        if high - low > widest {
+            widest = high - low
+            axis = a
+        }
+    }
+    sort_by_middle(mut list, boxes, axis, mut spare)
+    let half = list.len() / 2
+    split(mut list[..half], boxes, mut spare, base, mut ends)
+    split(mut list[half..], boxes, mut spare, base + half, mut ends)
+}
+
+@inline
+priv fn middle(boxes: [f64], r: u32, axis: u64) -> f64 { boxes[r.to_u64() * 6 + axis] + boxes[r.to_u64() * 6 + 3 + axis] }
+
+/// A stable merge sort, because JavaScript's sort is stable too.
+priv fn sort_by_middle(mut list: [u32], boxes: [f64], axis: u64, mut spare: [u32]) {
+    let n = list.len()
+    let width: u64 = 1
+    while width < n {
+        let from: u64 = 0
+        while from < n {
+            let mid = if from + width < n { from + width } else { n }
+            let to = if from + width * 2 < n { from + width * 2 } else { n }
+            let a = from
+            let b = mid
+            for i in from..to {
+                if a < mid && (b >= to || middle(boxes, list[a], axis) <= middle(boxes, list[b], axis)) {
+                    spare[i] = list[a]
+                    a += 1
+                } else {
+                    spare[i] = list[b]
+                    b += 1
+                }
+            }
+            from = to
+        }
+        let _ = list.copy_from(spare[..n])
+        width *= 2
+    }
+}
+
+test "luck gives the same numbers as JavaScript" {
+    let dice: [u32; 1] = [7]
+    // (7 * 1664525 + 1013904223) as 32 bits, over 2^32
+    assert luck(mut dice) == 1025555898.0 / 4294967296.0
+    assert dice[0] == 1025555898
+}
+
+test "ties round to even" {
+    for (x, want) in [(0.5f64, 0.0f64), (1.5, 2.0), (2.5, 2.0), (2.51, 3.0), (254.5, 254.0), (91.49, 91.0)] { assert x + ROUNDS - ROUNDS == want }
+}
+
+test "nearest rounds halves up" {
+    assert nearest(2.5) == 3 && nearest(-2.5) == -2 && nearest(-0.4) == 0 && nearest(-2.6) == -3 && nearest(0.0) == 0
+}
+
+test "the sort is stable" {
+    let boxes: Vec<f64> = []
+    for v in [3.0f64, 1.0, 1.0, 2.0, 1.0] { for _ in 0..6 { boxes.push(v) } }
+    let list: [u32; 5] = [0, 4, 1, 3, 2]
+    let spare: [u32; 5] = [0; 5]
+    sort_by_middle(mut list, boxes, 0, mut spare)
+    assert list[..].eq([4, 1, 2, 3, 0])
+}

@@ -1,0 +1,9 @@
+*.wasm binary
+*.stl binary
+*.webp binary
+*.jpg binary
+*.png binary
+*.blood text eol=lf
+*.js text eol=lf
+*.mjs text eol=lf
+tools/harden-wasm.mjs linguist-vendored

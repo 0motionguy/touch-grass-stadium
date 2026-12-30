@@ -1,0 +1,106 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width">
+<title>A small stadium, built by Blood</title>
+<style>
+  body { margin: 0; overflow: hidden; background: #120a2e; font: 700 16px/1.4 system-ui, sans-serif; color: #fff }
+  canvas { display: block }
+  p { position: fixed; left: 20px; bottom: 16px; margin: 0 }
+</style>
+<script type="importmap">
+  { "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.187.0/build/three.module.js",
+    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.187.0/examples/jsm/"
+  } }
+</script>
+<p id="said">Loading</p>
+<script type="module">
+  import * as THREE from 'three'
+  import { OrbitControls } from 'three/addons/controls/OrbitControls.js'
+  import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js'
+  import { OutputPass } from 'three/addons/postprocessing/OutputPass.js'
+  import { RenderPass } from 'three/addons/postprocessing/RenderPass.js'
+  import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js'
+  import { arena } from './arena.js'
+  import { Builder, Craft } from './builder.js'
+
+  // The stadium.
+  const builder = await Builder.load(fetch('stadium.wasm')), from = performance.now()
+  const stadium = new Craft({ builder, solid: true })
+  arena(stadium)
+  const mesh = stadium.blocks()
+  stadium.free()
+  const ms = performance.now() - from
+
+  // To the graphics card. The colors come as sRGB bytes, three.js wants them linear. The fourth byte is the material: 38 is neon, so it glows.
+  const { positions, colors, indices } = mesh, count = positions.length / 3, color = new Float32Array(count * 3), glow = new Float32Array(count), c = new THREE.Color()
+  for (let i = 0; i < count; i++) {
+    c.setRGB(colors[i * 4] / 255, colors[i * 4 + 1] / 255, colors[i * 4 + 2] / 255, THREE.SRGBColorSpace).toArray(color, i * 3)
+    glow[i] = colors[i * 4 + 3] === 38 ? 1 : 0
+  }
+  const geometry = new THREE.BufferGeometry()
+  geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3))
+  geometry.setAttribute('color', new THREE.BufferAttribute(color, 3))
+  geometry.setAttribute('glow', new THREE.BufferAttribute(glow, 1))
+  geometry.setIndex(new THREE.BufferAttribute(indices, 1))
+  // Flat faces need no normals. For round ones call soften() before blocks() and use mesh.normals as "normal".
+  const material = new THREE.MeshStandardMaterial({ vertexColors: true, flatShading: true, roughness: 0.8 })
+  // What glows gets its light from itself and is brighter than white, whatever its color. The bloom below picks up everything that is.
+  material.onBeforeCompile = (shader) => {
+    shader.vertexShader = shader.vertexShader.replace('void main() {', 'attribute float glow; varying float vGlow;\nvoid main() { vGlow = glow;')
+    shader.fragmentShader = shader.fragmentShader.replace('void main() {', 'varying float vGlow;\nvoid main() {')
+      .replace('#include <emissivemap_fragment>', 'totalEmissiveRadiance += vColor.rgb * vGlow * 1.8 / max(0.25, luminance(vColor.rgb)); diffuseColor.rgb *= 1.0 - vGlow;')
+  }
+
+  // The night around it.
+  const NIGHT = 0x120a2e, scene = new THREE.Scene(), camera = new THREE.PerspectiveCamera(38, 1, 0.5, 1200), renderer = new THREE.WebGLRenderer()
+  scene.background = new THREE.Color(NIGHT)
+  scene.fog = new THREE.Fog(NIGHT, 50, 150)
+  const stand = new THREE.Mesh(geometry, material), ground = new THREE.Mesh(new THREE.CircleGeometry(600, 64).rotateX(-Math.PI / 2), new THREE.MeshStandardMaterial({ color: 0x3b2c78, roughness: 1 }))
+  stand.castShadow = stand.receiveShadow = ground.receiveShadow = true
+  ground.position.y = -0.31
+  const light = new THREE.DirectionalLight(0xfff0d0, 3), neon = new THREE.PointLight(0xff1030, 130, 30)
+  light.position.set(-24, 34, 26)
+  light.castShadow = true
+  light.shadow.mapSize.set(2048, 2048)
+  Object.assign(light.shadow.camera, { left: -30, right: 30, top: 26, bottom: -26, far: 110 })
+  light.shadow.normalBias = 0.05
+  neon.position.set(0, 11.5, -11.5)
+  scene.add(stand, ground, light, neon, new THREE.HemisphereLight(0x9f8cff, 0x3a2468, 1.6))
+  renderer.shadowMap.enabled = true
+  renderer.toneMapping = THREE.NeutralToneMapping
+  renderer.setPixelRatio(Math.min(devicePixelRatio, 2))
+  document.body.append(renderer.domElement)
+
+  const composer = new EffectComposer(renderer, new THREE.WebGLRenderTarget(1, 1, { type: THREE.HalfFloatType, samples: 4 }))
+  composer.addPass(new RenderPass(scene, camera))
+  composer.addPass(new UnrealBloomPass(new THREE.Vector2(1, 1), 0.5, 0.35, 1.2))
+  composer.addPass(new OutputPass())
+
+  const controls = new OrbitControls(camera, renderer.domElement)
+  controls.target.set(0, 2.6, -2)
+  controls.maxPolarAngle = 1.5
+  camera.position.set(0, 17, 41)
+  // In a narrower window the camera stands further back, so that all four floodlights are in the picture.
+  let back = 1
+  const fit = () => {
+    const now = Math.max(1, (1.9 * innerHeight) / innerWidth)
+    camera.position.sub(controls.target).multiplyScalar(now / back).add(controls.target)
+    back = now
+    scene.fog.near = 50 * back
+    scene.fog.far = 50 * back + 100
+    camera.aspect = innerWidth / innerHeight
+    camera.updateProjectionMatrix()
+    renderer.setSize(innerWidth, innerHeight)
+    composer.setSize(innerWidth, innerHeight)
+  }
+  addEventListener('resize', fit)
+  fit()
+  renderer.setAnimationLoop(() => {
+    controls.update()
+    composer.render()
+  })
+  document.querySelector('#said').textContent = `${(indices.length / 3).toLocaleString('en')} triangles, built by ${builder ? 'Blood' : 'JavaScript'} in ${ms.toFixed(0)} ms. Drag to turn it.`
+</script>
+</html>

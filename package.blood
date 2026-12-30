@@ -1,0 +1,7 @@
+/// Builds the stadiums of Touch Grass. No capabilities: it can't reach files, the network or the clock.
+Package {
+    name: "grass"
+    toolchain: "0.0.26"
+    caps: []
+    ffi: Ffi { symbols: ["grass_*"] }
+}
